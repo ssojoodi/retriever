@@ -27,7 +27,8 @@ Requires an **Apple silicon Mac with macOS 14 or later**.
 - **Return to your servers.** Successful connections remember the host, account, port, and last visited folder.
 - **Browse folders in place.** Expand the file tree, navigate with arrow keys, or double-click a folder to open it.
 - **Preview before saving.** Press Space or choose Preview from a file’s context menu. Escape closes the preview or cancels its download. Files larger than 1 MB require confirmation.
-- **Download where you choose.** Select files or folders with Command/Shift, then Download or drag them into Finder. Transfers run sequentially; folders include their contents and empty subfolders.
+- **Download where you choose.** Select files or folders with Command/Shift, then Download or drag them into Finder. Folders include their contents and empty subfolders.
+- **Queue another transfer.** Drag files into Retriever or out to Finder during an upload or download. Independent files can transfer two at a time when the server accepts a second connection without a password prompt. Folders and conflicts wait their turn.
 - **Upload files and folders.** Choose Upload (⌘U), or drag local items into Retriever. Drop onto a folder to upload there; elsewhere uploads to the displayed folder. Approve folder merges and file replacements separately. Cancel leaves completed files intact.
 - **Pause and resume a transfer.** Click Pause while uploading or downloading, then select the file in Transfers (⇧⌘J) and click Resume. Paused and interrupted files stay available after quitting Retriever. For a folder or batch, reselect the remaining items after resuming the current file.
 - **Find previous transfers.** Transfers shows completed uploads and downloads. Select a row and use Show in Finder to reveal the local file. Clear History clears completed entries.

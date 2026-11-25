@@ -184,7 +184,41 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
     private let syncLabel = NSTextField(labelWithString: "")
     private var pendingShellDirectory: (Data, ConnectionSettings)?
     private var connectionGeneration = UUID()
-    private var pendingPromises: [PendingPromise] = []
+    private enum Drop {
+        case upload([TransferItem])
+        case download(PendingPromise)
+
+        var direction: TransferDirection {
+            switch self {
+            case .upload: .upload
+            case .download: .download
+            }
+        }
+
+        var items: [TransferItem] {
+            switch self {
+            case .upload(let items): items
+            case .download(let promise): [promise.item]
+            }
+        }
+
+        func fail(_ error: Error) {
+            if case .download(let promise) = self { promise.completion(error) }
+        }
+    }
+    private let queueLabel = NSTextField(labelWithString: "")
+    private var queuedDrops: [Drop] = [] { didSet { updateQueueLabel() } }
+    private var activeItems: [TransferItem] = [] { didSet { updateQueueLabel() } }
+    private var parallelTask: Task<Void, Never>?
+    private var parallelItem: TransferItem? { didSet { updateQueueLabel() } }
+    private var parallelSignal: SFTPCancellation?
+    private var parallelUnavailable = false
+    private var parallelUploadCompleted = false
+    private var parallelFailure: (TransferFailure, TransferDirection)?
+    private let makeParallelBrowser: () -> SFTPBrowser
+    private var acceptsDrops: Bool {
+        connected && !showingTerminal && afterCleanup == nil && (!busy || !activeItems.isEmpty || parallelTask != nil)
+    }
     private var activePromiseGroup: PromiseGroup?
     private var preparedPromiseGroup: PromiseGroup?
     private var applyFileConflict: TransferDecision?
@@ -215,7 +249,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
     private let pauseButton = NSButton(title: "Pause", target: nil, action: nil)
     private var afterCleanup: (@MainActor () -> Void)?
 
-    init(browser: SFTPBrowser = SFTPBrowser(askpass: Bundle.main.executableURL), history: ConnectionHistory = ConnectionHistory(), downloads: DownloadHistory = DownloadHistory(), sshTerminal: SSHTerminalViewController = SSHTerminalViewController()) {
+    init(browser: SFTPBrowser = SFTPBrowser(askpass: Bundle.main.executableURL), history: ConnectionHistory = ConnectionHistory(), downloads: DownloadHistory = DownloadHistory(), sshTerminal: SSHTerminalViewController = SSHTerminalViewController(), makeParallelBrowser: @escaping () -> SFTPBrowser = { SFTPBrowser() }) {
+        self.makeParallelBrowser = makeParallelBrowser
         self.sshTerminal = sshTerminal
         self.browser = browser
         self.history = history
@@ -290,6 +325,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
         hostField.font = .systemFont(ofSize: 13, weight: .semibold)
         pauseButton.setContentHuggingPriority(.required, for: .horizontal)
         pauseButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        queueLabel.font = .systemFont(ofSize: 11)
+        queueLabel.textColor = .secondaryLabelColor
+        queueLabel.setContentHuggingPriority(.required, for: .horizontal)
         pauseButton.target = self
         pauseButton.action = #selector(pauseTransfer)
         pauseButton.isHidden = true
@@ -337,7 +375,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
             paneControls.topAnchor.constraint(greaterThanOrEqualTo: header.topAnchor),
             paneControls.bottomAnchor.constraint(lessThanOrEqualTo: header.bottomAnchor)
         ])
-        for view in [header, scroll, status, empty, pauseButton, progress, sshTerminal.view, syncLabel] {
+        for view in [header, scroll, status, empty, queueLabel, pauseButton, progress, sshTerminal.view, syncLabel] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
@@ -355,7 +393,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
             scroll.bottomAnchor.constraint(equalTo: status.topAnchor, constant: -10),
             status.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16), status.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
             pauseButton.trailingAnchor.constraint(equalTo: progress.leadingAnchor, constant: -6), pauseButton.centerYAnchor.constraint(equalTo: status.centerYAnchor),
-            status.trailingAnchor.constraint(equalTo: pauseButton.leadingAnchor, constant: -8),
+            status.trailingAnchor.constraint(equalTo: queueLabel.leadingAnchor, constant: -8),
+            queueLabel.trailingAnchor.constraint(equalTo: pauseButton.leadingAnchor, constant: -8),
+            queueLabel.centerYAnchor.constraint(equalTo: status.centerYAnchor),
             syncLabel.leadingAnchor.constraint(equalTo: status.leadingAnchor),
             syncLabel.trailingAnchor.constraint(equalTo: status.trailingAnchor),
             syncLabel.centerYAnchor.constraint(equalTo: status.centerYAnchor),
@@ -562,6 +602,19 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
                     }
                 }
             }
+            activeItems = []
+            if let task = parallelTask {
+                cancellation = parallelSignal
+                pauseButton.isHidden = true
+                status.stringValue = "Transferring \(parallelItem?.localURL.lastPathComponent ?? "file")…"
+                await task.value
+            }
+            if parallelUploadCompleted, let path = directory?.path, afterCleanup == nil, let result = try? await browser.directory(path, cancellation: SFTPCancellation()) {
+                let message = status.stringValue
+                show(result)
+                status.stringValue = message
+            }
+            parallelUploadCompleted = false
             connected = await browser.isConnected
             sshTerminal.setBrowserConnection(connected ? activeSettings : nil)
             if signal.isCancelled, window?.attachedSheet == nil {
@@ -582,11 +635,15 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
             afterCleanup = nil
             completion?()
             if completion == nil {
-                startPendingPromises()
+                startNextDrop()
                 applyPendingShellDirectory()
             }
         }
     }
+    func windowDidEndSheet(_ notification: Notification) {
+        Task { @MainActor [weak self] in self?.startNextDrop() }
+    }
+
     private func show(_ result: RemoteDirectory) {
         let selectedPaths = Set(selectedNodes.map(\.path))
         let sameFolder = directory?.path == result.path
@@ -609,6 +666,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
         let expanded = settings == activeSettings && path == directory?.path ? expandedPaths : []
         let selection = selectedNode?.path
         pendingShellDirectory = nil
+        cancelQueuedDrops(SFTPError.disconnected)
+        parallelUnavailable = false
         connectionGeneration = UUID()
         sshTerminal.setBrowserConnection(nil)
         runOperation("Connecting to \(settings.host)…") { [self] signal in
@@ -721,12 +780,12 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
     // Pickers, drag-and-drop and integration checks share one transfer path.
     func uploadFile(_ source: URL) { uploadFiles([source]) }
     func uploadFiles(_ sources: [URL], to folder: Data? = nil) {
-        guard !busy, connected, !sources.isEmpty, let destination = folder ?? directory?.path else { return }
+        guard acceptsDrops, !sources.isEmpty, let destination = folder ?? directory?.path else { return }
         let items = sources.map { source in
             TransferItem(remotePath: SFTPSession.appending(Data(source.lastPathComponent.utf8), to: destination), localURL: source,
                          isDirectory: (try? source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])).map { $0.isDirectory == true && $0.isSymbolicLink != true } ?? false)
         }
-        startTransfer(items, direction: .upload)
+        enqueueDrop(.upload(items))
     }
     @objc func downloadSelected(_ sender: Any?) {
         guard window?.attachedSheet == nil, enabled(#selector(downloadSelected(_:))), let window else { return }
@@ -835,11 +894,14 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
         applyFileConflict = nil
         let visibleFolder = activeSettings == settings ? directory?.path : nil
         let expanded = expandedPaths
+        activeItems = items
         runOperation(direction == .upload ? "Preparing upload…" : "Preparing download…") { [self] signal in
             signal.enableRecovery(downloads.journal, settings: settings, resuming: restart ? nil : recovery)
             let online = await browser.isConnected
             if reconnectIfNeeded && (!online || activeSettings != settings) {
                 if activeSettings != settings {
+                    cancelQueuedDrops(SFTPError.disconnected)
+                    parallelUnavailable = false
                     sshTerminal.closeSession()
                     showingTerminal = false
                     directory = nil
@@ -933,6 +995,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
             runOperation("Discarding partial file…") { [self] signal in
                 let online = await browser.isConnected
                 if needsConnection && (activeSettings != record.settings || !online) {
+                    cancelQueuedDrops(SFTPError.disconnected)
+                    parallelUnavailable = false
                     sshTerminal.closeSession()
                     showingTerminal = false
                     directory = nil
@@ -970,7 +1034,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
 
     // Native file promises defer remote downloads until Finder accepts the drop.
     func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
-        guard !busy, connected, !showingTerminal, let settings = activeSettings, let node = item as? FileNode,
+        guard acceptsDrops, let settings = activeSettings, let node = item as? FileNode,
               !node.entry.attributes.isSymbolicLink, let name = String(data: node.entry.nameBytes, encoding: .utf8),
               !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else { return nil }
         // A folder promise already includes selected descendants.
@@ -1006,14 +1070,14 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
         return directory?.path
     }
     func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
-        guard !busy, connected, !showingTerminal, window?.attachedSheet == nil,
+        guard acceptsDrops, window?.attachedSheet == nil,
               info.draggingSource as? NSOutlineView !== table, !localDropURLs(info).isEmpty, dropFolder(item) != nil else { return [] }
         let target = (item as? FileNode).flatMap { $0.entry.attributes.isDirectory && !$0.entry.attributes.isSymbolicLink ? $0 : nil }
         outlineView.setDropItem(target, dropChildIndex: NSOutlineViewDropOnItemIndex)
         return .copy
     }
     func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
-        guard !busy, connected, !showingTerminal, window?.attachedSheet == nil, info.draggingSource as? NSOutlineView !== table,
+        guard acceptsDrops, window?.attachedSheet == nil, info.draggingSource as? NSOutlineView !== table,
               let folder = dropFolder(item) else { return false }
         let urls = localDropURLs(info)
         guard !urls.isEmpty else { return false }
@@ -1025,20 +1089,127 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
         guard group.generation == connectionGeneration, group.settings == activeSettings, connected, window?.isVisible == true else {
             completion(SFTPError.disconnected); return
         }
-        guard window?.attachedSheet == nil || activePromiseGroup === group else { completion(CancellationError()); return }
-        guard !busy || activePromiseGroup === group else { completion(CancellationError()); return }
-        if activePromiseGroup !== group { applyFileConflict = group.fileConflict }
-        activePromiseGroup = group
-        pendingPromises.append(PendingPromise(item: item, group: group, completion: completion))
-        startPendingPromises()
+        guard acceptsDrops else { completion(CancellationError()); return }
+        enqueueDrop(.download(PendingPromise(item: item, group: group, completion: completion)))
     }
-    private func startPendingPromises() {
-        guard !busy, window?.attachedSheet == nil, !pendingPromises.isEmpty else { return }
-        activePromiseGroup = pendingPromises.first?.group
-        applyFileConflict = activePromiseGroup?.fileConflict
+
+    private func updateQueueLabel() {
+        var parts: [String] = []
+        if parallelItem != nil && !activeItems.isEmpty { parts.append("2 active") }
+        if !queuedDrops.isEmpty { parts.append("\(queuedDrops.count) queued") }
+        queueLabel.stringValue = parts.joined(separator: " · ")
+        queueLabel.toolTip = parallelItem?.localURL.lastPathComponent
+    }
+
+    private func enqueueDrop(_ drop: Drop) {
+        queuedDrops.append(drop)
+        if busy {
+            tryParallelDrop()
+        } else { startNextDrop() }
+    }
+
+    private func tryParallelDrop() {
+        guard window?.attachedSheet == nil, afterCleanup == nil, parallelTask == nil, !parallelUnavailable, parallelFailure == nil, !activeItems.isEmpty,
+              let settings = activeSettings, let drop = queuedDrops.first,
+              drop.items.count == 1, let item = drop.items.first, !item.isDirectory,
+              activeItems.allSatisfy({ !$0.isDirectory && $0.remotePath != item.remotePath &&
+                  $0.localURL.standardizedFileURL != item.localURL.standardizedFileURL }) else { return }
+        if let group = activePromiseGroup, group.expectedPaths.count > 1 { return }
+        if case .download(let promise) = drop, promise.group.expectedPaths.count != 1 || promise.group.cancelled { return }
+        queuedDrops.removeFirst()
+        let worker = makeParallelBrowser()
+        let signal = SFTPCancellation()
+        parallelItem = item
+        parallelSignal = signal
+        parallelTask = Task { [self] in
+            var continueQueue = false
+            defer {
+                parallelItem = nil
+                parallelSignal = nil
+                parallelTask = nil
+                if continueQueue { tryParallelDrop() }
+            }
+            do {
+                _ = try await worker.connect(settings, cancellation: signal)
+            } catch {
+                if signal.isCancelled { drop.fail(CancellationError()) }
+                else {
+                    parallelUnavailable = true
+                    queuedDrops.insert(drop, at: 0)
+                }
+                return
+            }
+            do {
+                try signal.check()
+                let report: @Sendable (UInt64) -> Void = { [weak self] bytes in
+                    Task { @MainActor [weak self] in
+                        guard let self, cancellation === signal, parallelSignal === signal else { return }
+                        let count = ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
+                        status.stringValue = "\(item.localURL.lastPathComponent) — \(count)"
+                        pauseButton.isHidden = !signal.canPause
+                    }
+                }
+                let bytes: UInt64
+                switch drop {
+                case .upload:
+                    signal.enableRecovery(downloads.journal, settings: settings)
+                    bytes = try await worker.upload(item.localURL, to: item.remotePath, cancellation: signal, progress: report)
+                    parallelUploadCompleted = true
+                case .download:
+                    guard let attrs = try await worker.attributes(at: item.remotePath, cancellation: signal),
+                          attrs.permissions.map({ $0 & 0xf000 == 0x8000 }) == true else { throw TransferIssue.unsupportedItem }
+                    bytes = try await worker.download(item.remotePath, to: item.localURL, cancellation: signal, progress: report)
+                }
+                continueQueue = true
+                if cancellation === signal {
+                    let verb = drop.direction == .upload ? "Uploaded" : "Downloaded"
+                    status.stringValue = "\(verb) \(item.localURL.lastPathComponent)"
+                }
+                downloads.record(filename: item.localURL.lastPathComponent, settings: settings, remotePath: item.remotePath, destination: item.localURL, byteCount: bytes, uploaded: drop.direction == .upload)
+                if case .download(let promise) = drop { promise.completion(nil) }
+            } catch SFTPError.uploadDestinationExists {
+                queuedDrops.insert(drop, at: 0)
+            } catch SFTPError.destinationExists {
+                queuedDrops.insert(drop, at: 0)
+            } catch {
+                drop.fail(error)
+                if !(error is CancellationError) {
+                    parallelFailure = (TransferFailure(item: item, error: error), drop.direction)
+                }
+            }
+            await worker.disconnect()
+        }
+    }
+
+    private func startNextDrop() {
+        guard !busy, window?.attachedSheet == nil else { return }
+        if let (failure, direction) = parallelFailure {
+            parallelFailure = nil
+            var summary = TransferSummary()
+            summary.failures = [failure]
+            showTransferSummary(summary, direction: direction, items: [failure.item])
+            return
+        }
+        guard let next = queuedDrops.first else { return }
+        guard connected, window?.isVisible == true else {
+            cancelQueuedDrops(SFTPError.disconnected)
+            status.stringValue = "Connection closed. Queued transfers stopped."
+            return
+        }
+        if case .upload(let items) = next {
+            queuedDrops.removeFirst()
+            startTransfer(items, direction: .upload)
+            tryParallelDrop()
+            return
+        }
+        guard case .download(let first) = next else { return }
+        activePromiseGroup = first.group
+        activeItems = [first.item]
+        applyFileConflict = first.group.fileConflict
         runOperation("Preparing dropped downloads…") { [self] signal in
-            while !pendingPromises.isEmpty {
-                let promise = pendingPromises.removeFirst()
+            while case .download(let promise)? = queuedDrops.first, promise.group === first.group {
+                queuedDrops.removeFirst()
+                activeItems = [promise.item]
                 let group = promise.group
                 group.items.append(promise.item)
                 group.completedPaths.insert(promise.item.remotePath)
@@ -1065,8 +1236,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
                 group.resultsShown = true
                 showTransferSummary(group.summary, direction: .download, items: group.items)
             }
-            // Keep ownership until runOperation clears busy: Finder may request
-            // another promised file while the operation finishes on the actor.
+            // Remaining groups retain their own conflict decisions and callbacks.
         }
     }
     private func advancePreview(_ direction: Int) {
@@ -1179,7 +1349,14 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
         guard enabled(#selector(reconnect(_:))), let activeSettings else { return }
         connect(activeSettings, startingAt: directory?.path)
     }
+    private func cancelQueuedDrops(_ error: Error) {
+        let pending = queuedDrops
+        queuedDrops.removeAll()
+        for drop in pending { drop.fail(error) }
+    }
+
     @objc func cancel(_ sender: Any?) {
+        parallelSignal?.cancel()
         activePromiseGroup?.cancelled = true
         if let sheet = conflictAlert?.window, let window { window.endSheet(sheet, returnCode: .alertFirstButtonReturn) }
         cancellation?.cancel()
@@ -1191,6 +1368,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
         // Confirmation can run the event loop; do not interrupt work started there.
         guard !busy else { return }
         pendingShellDirectory = nil
+        cancelQueuedDrops(SFTPError.disconnected)
+        parallelUnavailable = false
         connectionGeneration = UUID()
         sshTerminal.setBrowserConnection(nil)
         runOperation("Disconnecting…") { [self] _ in
@@ -1226,6 +1405,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
         sshTerminal.stop()
         // A worker completion can arrive while the modal alert runs.
         guard busy else { return true }
+        cancelQueuedDrops(CancellationError())
         afterCleanup = afterCancellation
         cancel(nil)
         return false
@@ -1239,6 +1419,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
     }
     func windowWillClose(_ notification: Notification) {
         if notification.object as? NSWindow === previewPanel { closePreview(); return }
+        cancelQueuedDrops(CancellationError())
         closePreview()
         sshTerminal.stop()
         let browser = browser

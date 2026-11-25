@@ -8,16 +8,20 @@ struct BrowserChecks {
     static func main() throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
         let uploadFinalization = CommandLine.arguments.contains("--upload-finalization")
-        let browser = SFTPBrowser(initialPath: Data(root.appendingPathComponent("files").path.utf8)) { settings, signal in
-            let options = ["-F", "/dev/null", "-i", root.appendingPathComponent("client_key").path,
-                           "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-                           "-o", "GlobalKnownHostsFile=/dev/null",
-                           "-o", "UserKnownHostsFile=\(root.appendingPathComponent("known_hosts").path)"]
-            if uploadFinalization {
-                return try SFTPSession(executable: URL(fileURLWithPath: "/usr/bin/python3"), arguments: ["scripts/upload_fault_proxy.py", root.appendingPathComponent("upload-fault-mode").path, "/usr/bin/ssh"] + options + SFTPSession.sshArguments(settings), cancellation: signal)
+        func makeBrowser(refuse: Bool = false) -> SFTPBrowser {
+            SFTPBrowser(initialPath: Data(root.appendingPathComponent("files").path.utf8)) { settings, signal in
+                if refuse { throw SFTPError.disconnected }
+                let options = ["-F", "/dev/null", "-i", root.appendingPathComponent("client_key").path,
+                               "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+                               "-o", "GlobalKnownHostsFile=/dev/null",
+                               "-o", "UserKnownHostsFile=\(root.appendingPathComponent("known_hosts").path)"]
+                if uploadFinalization {
+                    return try SFTPSession(executable: URL(fileURLWithPath: "/usr/bin/python3"), arguments: ["scripts/upload_fault_proxy.py", root.appendingPathComponent("upload-fault-mode").path, "/usr/bin/ssh"] + options + SFTPSession.sshArguments(settings), cancellation: signal)
+                }
+                return try SFTPSession(executable: URL(fileURLWithPath: "/usr/bin/ssh"), arguments: options + SFTPSession.sshArguments(settings), cancellation: signal)
             }
-            return try SFTPSession(executable: URL(fileURLWithPath: "/usr/bin/ssh"), arguments: options + SFTPSession.sshArguments(settings), cancellation: signal)
         }
+        let browser = makeBrowser()
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         app.finishLaunching()
@@ -27,7 +31,11 @@ struct BrowserChecks {
         defer { defaults.removePersistentDomain(forName: suite) }
         let history = ConnectionHistory(defaults: defaults)
         let downloads = DownloadHistory(defaults: defaults)
-        let controller = MainWindowController(browser: browser, history: history, downloads: downloads)
+        var extraSessions = 0
+        let controller = MainWindowController(browser: browser, history: history, downloads: downloads) {
+            extraSessions += 1
+            return makeBrowser(refuse: extraSessions > 2)
+        }
         let window = controller.window!
         controller.showWindow(nil)
         window.makeKeyAndOrderFront(nil)
@@ -53,6 +61,8 @@ struct BrowserChecks {
         let nestedFolder = emptyFolder.appendingPathComponent("Nested")
         try FileManager.default.createDirectory(at: nestedFolder, withIntermediateDirectories: true)
         if uploadFinalization {
+            try checkQueuedDrops(controller, outline: outline, root: root)
+            precondition(extraSessions == 3)
             try checkUploadFinalization(controller, root: root)
             controller.disconnect(nil)
             waitUntil("Disconnect after upload checks") { !controller.busy }
@@ -595,6 +605,65 @@ struct BrowserChecks {
         precondition(downloads.entries.count == historyCount, "Preview navigation must not add download history")
         print("PASS: preview Up/Down, outline navigation, folder/symlink skipping, bounds, frame preservation, large-file approval/decline, errors, cancellation and cleanup")
 
+    }
+
+    private static func checkQueuedDrops(_ controller: MainWindowController, outline: NSOutlineView, root: URL) throws {
+        let folder = root.appendingPathComponent("files")
+        let marker = root.appendingPathComponent("upload-fault-mode")
+        let payloadRow = (0..<outline.numberOfRows).first {
+            (outline.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue == "payload.bin"
+        }!
+        outline.selectRowIndexes(IndexSet(integer: payloadRow), byExtendingSelection: false)
+        let heldDownload = root.appendingPathComponent("held-download.bin")
+        try "hold-read".write(to: marker, atomically: true, encoding: .utf8)
+        controller.retrieveSelection(to: heldDownload)
+        let concurrent = root.appendingPathComponent("concurrent-upload")
+        try Data([8, 9]).write(to: concurrent)
+        controller.uploadFile(concurrent)
+        let queued = root.appendingPathComponent("queued-folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: queued, withIntermediateDirectories: false)
+        controller.uploadFile(queued)
+        try captureRendered(controller.window!, filename: "queued-file-drops.png")
+        waitUntil("Parallel upload finishes before held download") {
+            FileManager.default.fileExists(atPath: folder.appendingPathComponent("concurrent-upload").path)
+        }
+        precondition(!FileManager.default.fileExists(atPath: heldDownload.path))
+        try FileManager.default.removeItem(at: marker)
+        waitUntil("Queued folder finishes") { !controller.busy && FileManager.default.fileExists(atPath: folder.appendingPathComponent("queued-folder").path) }
+        precondition(tryBytes(heldDownload) == tryBytes(folder.appendingPathComponent("payload.bin")))
+        for attempt in 1...2 {
+            let source = root.appendingPathComponent("held-\(attempt)")
+            let target = folder.appendingPathComponent(source.lastPathComponent)
+            try Data([1, 2, 3]).write(to: source)
+            try "hold-close".write(to: marker, atomically: true, encoding: .utf8)
+            controller.uploadFile(source)
+            waitUntil("Held foreground upload") {
+                descendants(controller.window!.contentView!).compactMap { $0 as? NSTextField }.contains { $0.stringValue.hasPrefix("Finishing upload…") }
+            }
+            let row = (0..<outline.numberOfRows).first {
+                (outline.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue == "payload.bin"
+            }!
+            let promise = controller.outlineView(outline, pasteboardWriterForItem: outline.item(atRow: row)!) as! RemoteFilePromise
+            controller.finishFileDrag(operation: .copy)
+            let destination = root.appendingPathComponent("promised-\(attempt)")
+            var callbacks = 0
+            promise.filePromiseProvider(promise, writePromiseTo: destination) { error in
+                precondition(error == nil)
+                Task { @MainActor in callbacks += 1 }
+            }
+            if attempt == 1 {
+                waitUntil("Parallel Finder download before upload publishes") { callbacks == 1 }
+                precondition(!FileManager.default.fileExists(atPath: target.path))
+            }
+            let extra = root.appendingPathComponent("queued-\(attempt)")
+            try Data([4, 5]).write(to: extra)
+            controller.uploadFiles([extra], to: Data(folder.appendingPathComponent("Empty folder").path.utf8))
+            try FileManager.default.removeItem(at: marker)
+            waitUntil("Queue drained") { !controller.busy && callbacks == 1 }
+            precondition(tryBytes(destination) == tryBytes(folder.appendingPathComponent("payload.bin")))
+            precondition(tryBytes(folder.appendingPathComponent("Empty folder/queued-\(attempt)")) == Data([4, 5]))
+        }
+        print("PASS: concurrent Finder promise, queued drops and serial fallback")
     }
 
     private static func checkUploadFinalization(_ controller: MainWindowController, root: URL) throws {
