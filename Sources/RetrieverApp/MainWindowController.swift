@@ -1,6 +1,9 @@
 import AppKit
+import Carbon.HIToolbox
 import Quartz
 import RetrieverCore
+
+private let previewConfirmationLimitBytes: UInt64 = 1_000_000
 
 /// A compact label that keeps its complete value for hover, accessibility, and copying.
 @MainActor
@@ -84,9 +87,9 @@ private final class FileOutlineView: NSOutlineView {
     var navigatePreview: ((Int) -> Bool)?
     var canOpenMenu: (() -> Bool)?
     override func keyDown(with event: NSEvent) {
-        if [125, 126].contains(event.keyCode),
+        if [UInt16(kVK_DownArrow), UInt16(kVK_UpArrow)].contains(event.keyCode),
            event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-           navigatePreview?(event.keyCode == 125 ? 1 : -1) == true { return }
+           navigatePreview?(event.keyCode == UInt16(kVK_DownArrow) ? 1 : -1) == true { return }
         if event.charactersIgnoringModifiers == " ", event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
             if !event.isARepeat { preview?() }
             return
@@ -138,10 +141,10 @@ private final class PreviewPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) { escape?() }
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, attachedSheet == nil {
-            if event.keyCode == 53 { escape?(); return }
-            if [125, 126].contains(event.keyCode),
+            if event.keyCode == UInt16(kVK_Escape) { escape?(); return }
+            if [UInt16(kVK_DownArrow), UInt16(kVK_UpArrow)].contains(event.keyCode),
                event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
-                navigate?(event.keyCode == 125 ? 1 : -1)
+                navigate?(event.keyCode == UInt16(kVK_DownArrow) ? 1 : -1)
                 return
             }
         }
@@ -153,7 +156,7 @@ private final class PreviewPanel: NSPanel {
 private final class BrowserWindow: NSWindow {
     var cancelTransfer: (() -> Bool)?
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil, cancelTransfer?() == true { return }
+        if event.type == .keyDown, event.keyCode == UInt16(kVK_Escape), attachedSheet == nil, cancelTransfer?() == true { return }
         super.sendEvent(event)
     }
 }
@@ -1258,7 +1261,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
 
     @objc func previewSelected(_ sender: Any?) {
         guard window?.attachedSheet == nil, enabled(#selector(previewSelected(_:))), let node = selectedNode else { return }
-        if node.entry.attributes.size.map({ $0 > 1_000_000 }) ?? true { confirmPreview(node) }
+        if node.entry.attributes.size.map({ $0 > previewConfirmationLimitBytes }) ?? true { confirmPreview(node) }
         else { preparePreview(node, approved: false) }
     }
     private func confirmPreview(_ node: FileNode) {
@@ -1288,7 +1291,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
             let filename = node.entry.name.replacingOccurrences(of: "/", with: "_")
             let destination = temporary.appendingPathComponent(filename)
             do {
-                try await browser.download(node.path, to: destination, maximumBytes: approved ? nil : 1_000_000, cancellation: signal) { [weak self] bytes in
+                try await browser.download(node.path, to: destination, maximumBytes: approved ? nil : previewConfirmationLimitBytes, cancellation: signal) { [weak self] bytes in
                     Task { @MainActor [weak self] in
                         guard let self, busy, cancellation === signal else { return }
                         let count = ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
