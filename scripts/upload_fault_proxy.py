@@ -67,6 +67,10 @@ try:
         if mode == 'delay-read' and kind == 5:
             marker.unlink()
             time.sleep(2)
+        if (kind == 5 and mode == 'hold-read') or (kind == 4 and wrote and mode == 'hold-close'):
+            deadline = time.monotonic() + 10
+            while marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
         if kind == 4 and wrote:
             wrote = False
             if mode in ('delay', 'drop'):
