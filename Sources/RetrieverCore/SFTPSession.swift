@@ -2,6 +2,15 @@ import Foundation
 import Darwin
 import CryptoKit
 
+private let sftpProtocolVersion: UInt32 = 3
+
+private enum SFTPOpenFlag {
+    static let read: UInt32 = 1
+    static let write: UInt32 = 2
+    static let create: UInt32 = 8
+    static let exclusive: UInt32 = 32
+}
+
 public enum DownloadDestinationPolicy: Sendable {
     case exclusive
     case replaceApproved
@@ -112,13 +121,13 @@ public final class SFTPSession {
             guard fcntl(descriptor, F_SETFL, O_NONBLOCK) != -1,
                   fcntl(descriptor, F_SETNOSIGPIPE, 1) != -1 else { throw SFTPError.disconnected }
             var initialization = SFTPWriter()
-            initialization.byte(1)
-            initialization.uint32(3)
+            initialization.byte(SFTPMessage.initialize.rawValue)
+            initialization.uint32(sftpProtocolVersion)
             try send(initialization)
             var response = try receive()
-            guard try response.byte() == 2 else { throw SFTPError.malformedPacket }
+            guard try response.byte() == SFTPMessage.version.rawValue else { throw SFTPError.malformedPacket }
             let version = try response.uint32()
-            guard version == 3 else { throw SFTPError.unsupportedVersion(version) }
+            guard version == sftpProtocolVersion else { throw SFTPError.unsupportedVersion(version) }
             while response.remaining > 0 {
                 let name = try response.bytes()
                 let version = try response.bytes()
@@ -150,7 +159,7 @@ public final class SFTPSession {
     public func canonicalPath(_ path: Data) throws -> Data {
         var payload = SFTPWriter()
         payload.bytes(path)
-        var response = try request(16, payload: payload, expecting: 104)
+        var response = try request(.realpath, payload: payload, expecting: .name)
         guard try response.uint32() == 1 else { throw SFTPError.malformedPacket }
         let canonical = try response.bytes()
         _ = try response.bytes()
@@ -162,14 +171,14 @@ public final class SFTPSession {
     public func listDirectory(_ path: Data) throws -> [RemoteEntry] {
         var payload = SFTPWriter()
         payload.bytes(path)
-        var response = try request(11, payload: payload, expecting: 102)
+        var response = try request(.openDirectory, payload: payload, expecting: .handle)
         let handle = try response.bytes()
         defer { finishHandle(handle) }
         var entries: [RemoteEntry] = []
         while true {
             var read = SFTPWriter()
             read.bytes(handle)
-            do { response = try request(12, payload: read, expecting: 104) }
+            do { response = try request(.readDirectory, payload: read, expecting: .name) }
             catch SFTPError.server(1, _) { break }
             let count = try response.uint32()
             guard count > 0, count <= response.remaining / 12 else { throw SFTPError.malformedPacket }
@@ -195,7 +204,7 @@ public final class SFTPSession {
         var payload = SFTPWriter()
         payload.bytes(path)
         do {
-            var response = try request(7, payload: payload, expecting: 105)
+            var response = try request(.lstat, payload: payload, expecting: .attributes)
             let attributes = try response.attributes()
             guard response.remaining == 0 else { throw SFTPError.malformedPacket }
             return attributes
@@ -205,9 +214,9 @@ public final class SFTPSession {
     public func createDirectory(at path: Data) throws {
         var payload = SFTPWriter()
         payload.bytes(path)
-        payload.uint32(4)
+        payload.uint32(SFTPAttributeFlag.permissions)
         payload.uint32(0o700)
-        _ = try request(14, payload: payload, expecting: 101)
+        _ = try request(.makeDirectory, payload: payload, expecting: .status)
     }
 
     /// Writes a sibling temporary file, then atomically publishes under an explicit destination policy.
@@ -223,9 +232,9 @@ public final class SFTPSession {
         try validateDestination(directory, name: name, policy: policy)
         var payload = SFTPWriter()
         payload.bytes(path)
-        payload.uint32(1) // SSH_FXF_READ
+        payload.uint32(SFTPOpenFlag.read)
         payload.uint32(0) // no requested attributes
-        var response = try request(3, payload: payload, expecting: 102)
+        var response = try request(.open, payload: payload, expecting: .handle)
         let handle = try response.bytes()
         defer { finishHandle(handle) }
         let context = cancellation.recovery
@@ -302,7 +311,7 @@ public final class SFTPSession {
                 read.bytes(handle)
                 read.uint64(offset)
                 read.uint32(32768)
-                do { response = try request(5, payload: read, expecting: 103) }
+                do { response = try request(.read, payload: read, expecting: .data) }
                 catch SFTPError.server(1, _) { break }
                 let bytes = try response.bytes()
                 guard !bytes.isEmpty, bytes.count <= 32768, response.remaining == 0 else { throw SFTPError.malformedPacket }
@@ -435,11 +444,11 @@ public final class SFTPSession {
             } else {
                 var open = SFTPWriter()
                 open.bytes(temporary)
-                open.uint32(2 | 8 | 32) // WRITE | CREAT | EXCL
-                open.uint32(4) // permissions: private until published, and thereafter.
+                open.uint32(SFTPOpenFlag.write | SFTPOpenFlag.create | SFTPOpenFlag.exclusive)
+                open.uint32(SFTPAttributeFlag.permissions) // permissions: private until published, and thereafter.
                 open.uint32(0o600)
                 opening = true
-                var response = try request(3, payload: open, expecting: 102)
+                var response = try request(.open, payload: open, expecting: .handle)
                 created = true
                 handle = try response.bytes()
                 guard response.remaining == 0 else { throw SFTPError.malformedPacket }
@@ -457,7 +466,7 @@ public final class SFTPSession {
                 write.bytes(handle!)
                 write.uint64(offset)
                 write.bytes(bytes)
-                _ = try request(6, payload: write, expecting: 101)
+                _ = try request(.write, payload: write, expecting: .status)
                 offset += UInt64(bytes.count)
                 if let record, offset >= record.bytes + 8388608 { try save(offset) }
                 progress(offset)
@@ -488,7 +497,7 @@ public final class SFTPSession {
             publishing = true
             checkpoint.publicationAttempted = true
             try save(offset)
-            _ = try request(policy == .replaceApproved ? 200 : 18, payload: rename, expecting: 101)
+            _ = try request(policy == .replaceApproved ? .extended : .rename, payload: rename, expecting: .status)
             if let record { try context?.journal.remove(record.id) }
             return offset
         } catch {
@@ -518,7 +527,7 @@ public final class SFTPSession {
                     if let handle { try closeHandle(handle) }
                     var remove = SFTPWriter()
                     remove.bytes(temporary)
-                    _ = try request(13, payload: remove, expecting: 101)
+                    _ = try request(.remove, payload: remove, expecting: .status)
                     created = false
                 } catch { handleFailure(error) }
             }
@@ -555,7 +564,7 @@ public final class SFTPSession {
         guard try self.attributes(at: path) == attributes else { throw SFTPError.uploadResumeMismatch }
         var remove = SFTPWriter()
         remove.bytes(path)
-        _ = try request(13, payload: remove, expecting: 101)
+        _ = try request(.remove, payload: remove, expecting: .status)
     }
 
     private func validateUploadSource(_ descriptor: Int32, identity: UploadSourceIdentity) throws {
@@ -566,7 +575,7 @@ public final class SFTPSession {
     private func handleAttributes(_ handle: Data) throws -> RemoteAttributes {
         var payload = SFTPWriter()
         payload.bytes(handle)
-        var response = try request(8, payload: payload, expecting: 105)
+        var response = try request(.fstat, payload: payload, expecting: .attributes)
         let attributes = try response.attributes()
         guard response.remaining == 0 else { throw SFTPError.malformedPacket }
         return attributes
@@ -576,9 +585,9 @@ public final class SFTPSession {
         guard attributes.permissions.map({ $0 & 0xF000 == 0x8000 }) == true else { throw SFTPError.uploadResumeMismatch }
         var open = SFTPWriter()
         open.bytes(path)
-        open.uint32(writable ? 3 : 1) // READ (+ WRITE); never CREATE or TRUNCATE.
+        open.uint32(writable ? SFTPOpenFlag.read | SFTPOpenFlag.write : SFTPOpenFlag.read) // READ (+ WRITE); never CREATE or TRUNCATE.
         open.uint32(0)
-        var response = try request(3, payload: open, expecting: 102)
+        var response = try request(.open, payload: open, expecting: .handle)
         let handle = try response.bytes()
         do {
             guard response.remaining == 0 else { throw SFTPError.malformedPacket }
@@ -601,7 +610,7 @@ public final class SFTPSession {
             read.bytes(handle); read.uint64(offset)
             let count = UInt32(min(32768, size - offset))
             read.uint32(count)
-            var response = try request(5, payload: read, expecting: 103)
+            var response = try request(.read, payload: read, expecting: .data)
             let remote = try response.bytes()
             guard !remote.isEmpty, remote.count <= count, response.remaining == 0 else { throw SFTPError.malformedPacket }
             guard try file.read(upToCount: remote.count) == remote else { throw SFTPError.uploadResumeMismatch }
@@ -644,33 +653,33 @@ public final class SFTPSession {
     private func closeHandle(_ handle: Data) throws {
         var payload = SFTPWriter()
         payload.bytes(handle)
-        _ = try request(4, payload: payload, expecting: 101)
+        _ = try request(.close, payload: payload, expecting: .status)
     }
 
-    private func request(_ type: UInt8, payload: SFTPWriter, expecting: UInt8) throws -> SFTPReader {
+    private func request(_ type: SFTPMessage, payload: SFTPWriter, expecting: SFTPMessage) throws -> SFTPReader {
         guard connected else { throw SFTPError.disconnected }
         try cancellation.check()
         exchangeInFlight = true
         requestID &+= 1
         var packet = SFTPWriter()
-        packet.byte(type)
+        packet.byte(type.rawValue)
         packet.uint32(requestID)
         packet.data.append(payload.data)
         try send(packet)
         var response = try receive()
         let responseType = try response.byte()
         guard try response.uint32() == requestID else { throw SFTPError.malformedPacket }
-        if responseType == 101 {
+        if responseType == SFTPMessage.status.rawValue {
             let code = try response.uint32()
             let message = String(decoding: try response.bytes(), as: UTF8.self)
             _ = try response.bytes()
             guard response.remaining == 0 else { throw SFTPError.malformedPacket }
             exchangeInFlight = false
             if code != 0 { throw SFTPError.server(code, message) }
-            guard expecting == 101 else { throw SFTPError.malformedPacket }
+            guard expecting == .status else { throw SFTPError.malformedPacket }
             return response
         }
-        guard responseType == expecting else { throw SFTPError.malformedPacket }
+        guard responseType == expecting.rawValue else { throw SFTPError.malformedPacket }
         exchangeInFlight = false
         return response
     }
