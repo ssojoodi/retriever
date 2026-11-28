@@ -4,7 +4,13 @@ import RetrieverCore
 @MainActor
 final class ConnectionSheet: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private let history: ConnectionHistory
-    private let alert = NSAlert()
+    private let panel = NSPanel(
+        contentRect: NSRect(x: 0, y: 0, width: 574, height: 364),
+        styleMask: [.titled, .resizable],
+        backing: .buffered, defer: false
+    )
+    private let connect = NSButton(title: "Connect", target: nil, action: nil)
+    private let cancel = NSButton(title: "Cancel", target: nil, action: nil)
     private let recents = NSTableView()
     private let newConnection = NSButton(title: "New Connection", target: nil, action: nil)
     private let emptyRecents = NSTextField(labelWithString: "No recent connections")
@@ -19,10 +25,17 @@ final class ConnectionSheet: NSObject, NSTextFieldDelegate, NSTableViewDataSourc
     init(history: ConnectionHistory) {
         self.history = history
         super.init()
-        alert.messageText = "Open SFTP Connection"
-        alert.informativeText = "Successful connections are saved on this Mac. Passwords are never saved."
-        alert.addButton(withTitle: "Connect")
-        alert.addButton(withTitle: "Cancel")
+        panel.title = "Open SFTP Connection"
+        panel.contentMinSize = panel.contentView!.frame.size
+        for button in [connect, cancel, newConnection, forget] {
+            button.bezelStyle = .rounded
+            button.controlSize = .regular
+            button.target = self
+        }
+        connect.action = #selector(accept(_:))
+        connect.keyEquivalent = "\r"
+        cancel.action = #selector(dismiss(_:))
+        cancel.keyEquivalent = "\u{1b}"
         recents.setAccessibilityLabel("Recent connections")
         recents.headerView = nil
         recents.rowHeight = 38
@@ -36,9 +49,9 @@ final class ConnectionSheet: NSObject, NSTextFieldDelegate, NSTableViewDataSourc
         let scroll = NSScrollView()
         scroll.documentView = recents
         scroll.hasVerticalScroller = true
+        scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
         scroll.borderType = .bezelBorder
-        scroll.widthAnchor.constraint(equalToConstant: 236).isActive = true
-        scroll.heightAnchor.constraint(equalToConstant: 188).isActive = true
+        scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 188).isActive = true
 
         newConnection.target = self
         newConnection.action = #selector(startNewConnection(_:))
@@ -54,7 +67,7 @@ final class ConnectionSheet: NSObject, NSTextFieldDelegate, NSTableViewDataSourc
         sidebar.orientation = .vertical
         sidebar.alignment = .leading
         sidebar.spacing = 8
-        sidebar.widthAnchor.constraint(equalToConstant: 236).isActive = true
+        scroll.widthAnchor.constraint(equalTo: sidebar.widthAnchor).isActive = true
         let fields = NSStackView()
         fields.orientation = .vertical
         fields.alignment = .leading
@@ -67,18 +80,34 @@ final class ConnectionSheet: NSObject, NSTextFieldDelegate, NSTableViewDataSourc
             field.delegate = self
             fields.addArrangedSubview(NSTextField(labelWithString: label))
             fields.addArrangedSubview(field)
-            field.widthAnchor.constraint(equalToConstant: 270).isActive = true
+            field.widthAnchor.constraint(equalTo: fields.widthAnchor).isActive = true
         }
         let note = NSTextField(wrappingLabelWithString: "Reconnect where you left off, or leave Remote folder empty to start at home.")
         note.font = .systemFont(ofSize: 11)
         note.textColor = .secondaryLabelColor
-        note.widthAnchor.constraint(equalToConstant: 270).isActive = true
         fields.addArrangedSubview(note)
+        note.widthAnchor.constraint(equalTo: fields.widthAnchor).isActive = true
         let split = NSStackView(views: [sidebar, fields])
         split.alignment = .top
         split.spacing = 20
-        split.frame = NSRect(origin: .zero, size: split.fittingSize)
-        alert.accessoryView = split
+        let footer = NSStackView(views: [cancel, connect])
+        footer.spacing = 8
+        let content = panel.contentView!
+        for view in [split, footer] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(view)
+        }
+        let inset: CGFloat = 24
+        NSLayoutConstraint.activate([
+            split.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
+            split.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
+            split.topAnchor.constraint(equalTo: content.topAnchor, constant: inset),
+            sidebar.widthAnchor.constraint(equalTo: split.widthAnchor, multiplier: 0.45),
+            sidebar.bottomAnchor.constraint(equalTo: split.bottomAnchor),
+            footer.topAnchor.constraint(equalTo: split.bottomAnchor, constant: 20),
+            footer.trailingAnchor.constraint(equalTo: split.trailingAnchor),
+            footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -inset)
+        ])
         reload()
     }
 
@@ -137,12 +166,12 @@ final class ConnectionSheet: NSObject, NSTextFieldDelegate, NSTableViewDataSourc
     @objc private func startNewConnection(_ sender: Any?) {
         recents.deselectAll(nil)
         populate(from: nil)
-        alert.window.makeFirstResponder(host)
+        panel.makeFirstResponder(host)
     }
 
     @objc private func connectRecent(_ sender: Any?) {
         guard recents.clickedRow >= 0 else { return }
-        alert.buttons[0].performClick(nil)
+        connect.performClick(nil)
     }
 
     private func populate(from record: SavedHost?) {
@@ -169,11 +198,19 @@ final class ConnectionSheet: NSObject, NSTextFieldDelegate, NSTableViewDataSourc
         folder.stringValue = ""
     }
 
+    @objc private func accept(_ sender: Any?) {
+        panel.sheetParent?.endSheet(panel, returnCode: .OK)
+    }
+
+    @objc private func dismiss(_ sender: Any?) {
+        panel.sheetParent?.endSheet(panel, returnCode: .cancel)
+    }
+
     func present(on window: NSWindow, completion: @escaping (ConnectionSettings?, Data?) -> Void) {
-        alert.window.initialFirstResponder = selectedHost == nil ? host : recents
-        alert.beginSheetModal(for: window) { [weak self] response in
+        panel.initialFirstResponder = selectedHost == nil ? host : recents
+        window.beginSheet(panel) { [weak self] response in
             guard let self else { return }
-            guard response == .alertFirstButtonReturn else { completion(nil, nil); return }
+            guard response == .OK else { completion(nil, nil); return }
             do {
                 let settings = try ConnectionSettings(host: host.stringValue, username: user.stringValue, port: port.stringValue)
                 let path: Data?

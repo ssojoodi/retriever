@@ -194,6 +194,15 @@ struct BrowserChecks {
         precondition(recents.selectedRow == -1 && savedFolder.stringValue.isEmpty, "Changed identity must clear another host's path")
         recents.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         pump()
+        let originalSheetSize = savedSheet.contentView!.bounds.size
+        let originalListSize = recents.enclosingScrollView!.bounds.size
+        let originalFolderWidth = savedFolder.bounds.width
+        savedSheet.setContentSize(NSSize(width: originalSheetSize.width + 140,
+                                         height: originalSheetSize.height + 80))
+        pump()
+        precondition(recents.enclosingScrollView!.bounds.width > originalListSize.width)
+        precondition(recents.enclosingScrollView!.bounds.height > originalListSize.height)
+        precondition(savedFolder.bounds.width > originalFolderWidth)
         let savedScreenshot = Process()
         savedScreenshot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
         savedScreenshot.arguments = ["-x", "-D", "1", "artifacts/verification/saved-hosts-sheet.png"]
