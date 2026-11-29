@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>RetrieverReleaseDate</key>
+    <string>$(RETRIEVER_RELEASE_DATE)</string>
     <key>RetrieverUpdateManifestURL</key>
     <string>$(RETRIEVER_UPDATE_MANIFEST_URL)</string>
     <key>RetrieverUpdateDownloadURL</key>

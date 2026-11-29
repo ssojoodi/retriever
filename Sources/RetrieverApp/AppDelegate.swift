@@ -19,6 +19,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if let icon = bundledIcon {
             options[.applicationIcon] = icon
         }
+        if let releaseDate = Bundle.main.object(forInfoDictionaryKey: "RetrieverReleaseDate") as? String,
+           !releaseDate.isEmpty {
+            options[.version] = releaseDate
+        }
         NSApp.orderFrontStandardAboutPanel(options: options)
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
