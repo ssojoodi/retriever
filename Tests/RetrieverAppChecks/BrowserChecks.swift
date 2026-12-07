@@ -181,22 +181,28 @@ struct BrowserChecks {
         waitUntil("Saved host sheet") { window.attachedSheet != nil }
         let savedSheet = window.attachedSheet!
         let controls = descendants(savedSheet.contentView!)
-        let savedPicker = controls.compactMap { $0 as? NSPopUpButton }.first!
-        precondition(savedPicker.indexOfSelectedItem == 1, "Most recent host must be selected")
+        let recents = controls.compactMap { $0 as? NSTableView }.first!
+        precondition(recents.selectedRow == 0, "Most recent host must be selected")
         let savedFolder = controls.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Remote folder" }!
         precondition(savedFolder.stringValue == String(decoding: savedPath, as: UTF8.self))
-        savedPicker.selectItem(at: 0)
-        NSApp.sendAction(savedPicker.action!, to: savedPicker.target, from: savedPicker)
+        controls.compactMap { $0 as? NSButton }.first { $0.title == "New Connection" }!.performClick(nil)
         let savedServer = controls.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Server" }!
         precondition(savedServer.stringValue.isEmpty && savedFolder.stringValue.isEmpty, "New connection clears saved values")
-        savedPicker.selectItem(at: 1)
-        NSApp.sendAction(savedPicker.action!, to: savedPicker.target, from: savedPicker)
+        recents.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         savedServer.stringValue = "other-server"
         savedServer.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: savedServer))
-        precondition(savedPicker.indexOfSelectedItem == 0 && savedFolder.stringValue.isEmpty, "Changed identity must clear another host's path")
-        savedPicker.selectItem(at: 1)
-        NSApp.sendAction(savedPicker.action!, to: savedPicker.target, from: savedPicker)
+        precondition(recents.selectedRow == -1 && savedFolder.stringValue.isEmpty, "Changed identity must clear another host's path")
+        recents.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         pump()
+        let originalSheetSize = savedSheet.contentView!.bounds.size
+        let originalListSize = recents.enclosingScrollView!.bounds.size
+        let originalFolderWidth = savedFolder.bounds.width
+        savedSheet.setContentSize(NSSize(width: originalSheetSize.width + 140,
+                                         height: originalSheetSize.height + 80))
+        pump()
+        precondition(recents.enclosingScrollView!.bounds.width > originalListSize.width)
+        precondition(recents.enclosingScrollView!.bounds.height > originalListSize.height)
+        precondition(savedFolder.bounds.width > originalFolderWidth)
         let savedScreenshot = Process()
         savedScreenshot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
         savedScreenshot.arguments = ["-x", "-D", "1", "artifacts/verification/saved-hosts-sheet.png"]
@@ -477,7 +483,7 @@ struct BrowserChecks {
         let forgetControls = descendants(forgetSheet.contentView!)
         forgetControls.compactMap { $0 as? NSButton }.first { $0.title == "Forget" }!.performClick(nil)
         precondition(history.hosts.isEmpty, "Forget must remove persisted host")
-        precondition(forgetControls.compactMap { $0 as? NSPopUpButton }.first!.indexOfSelectedItem == 0)
+        precondition(forgetControls.compactMap { $0 as? NSTableView }.first!.numberOfRows == 0)
         forgetControls.compactMap { $0 as? NSButton }.first { $0.title == "Cancel" }!.performClick(nil)
         waitUntil("Forget sheet dismissal") { window.attachedSheet == nil }
         window.performClose(nil)

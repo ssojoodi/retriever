@@ -1,11 +1,12 @@
 import AppKit
+import Carbon.HIToolbox
 import RetrieverCore
 
 @MainActor
 private final class DownloadsTable: NSTableView {
     var reveal: (() -> Void)?
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 36, event.modifierFlags.intersection([.command, .control, .option]).isEmpty { reveal?(); return }
+        if event.keyCode == UInt16(kVK_Return), event.modifierFlags.intersection([.command, .control, .option]).isEmpty { reveal?(); return }
         super.keyDown(with: event)
     }
 }

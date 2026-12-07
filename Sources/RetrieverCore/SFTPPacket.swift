@@ -1,5 +1,37 @@
 import Foundation
 
+enum SFTPMessage: UInt8 {
+    case initialize = 1
+    case version = 2
+    case open = 3
+    case close = 4
+    case read = 5
+    case write = 6
+    case lstat = 7
+    case fstat = 8
+    case openDirectory = 11
+    case readDirectory = 12
+    case remove = 13
+    case makeDirectory = 14
+    case realpath = 16
+    case rename = 18
+    case status = 101
+    case handle = 102
+    case data = 103
+    case name = 104
+    case attributes = 105
+    case extended = 200
+}
+
+enum SFTPAttributeFlag {
+    static let size: UInt32 = 1
+    static let owner: UInt32 = 2
+    static let permissions: UInt32 = 4
+    static let times: UInt32 = 8
+    static let extended: UInt32 = 0x80000000
+    static let supported = size | owner | permissions | times | extended
+}
+
 public enum SFTPError: LocalizedError, Equatable {
     case malformedPacket
     case unsupportedVersion(UInt32)
@@ -90,16 +122,16 @@ struct SFTPReader {
     }
     mutating func attributes() throws -> RemoteAttributes {
         let flags = try uint32()
-        guard flags & ~UInt32(0x8000000F) == 0 else { throw SFTPError.malformedPacket }
-        let size = flags & 1 != 0 ? try uint64() : nil
-        if flags & 2 != 0 { _ = try take(8) }
-        let permissions = flags & 4 != 0 ? try uint32() : nil
+        guard flags & ~SFTPAttributeFlag.supported == 0 else { throw SFTPError.malformedPacket }
+        let size = flags & SFTPAttributeFlag.size != 0 ? try uint64() : nil
+        if flags & SFTPAttributeFlag.owner != 0 { _ = try take(8) }
+        let permissions = flags & SFTPAttributeFlag.permissions != 0 ? try uint32() : nil
         var modified: Date?
-        if flags & 8 != 0 {
+        if flags & SFTPAttributeFlag.times != 0 {
             _ = try uint32()
             modified = Date(timeIntervalSince1970: TimeInterval(try uint32()))
         }
-        if flags & 0x80000000 != 0 {
+        if flags & SFTPAttributeFlag.extended != 0 {
             let count = try uint32()
             guard count <= remaining / 8 else { throw SFTPError.malformedPacket }
             for _ in 0..<count { _ = try bytes(); _ = try bytes() }
