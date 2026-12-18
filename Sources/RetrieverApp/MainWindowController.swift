@@ -1,7 +1,36 @@
 import AppKit
 import Carbon.HIToolbox
 import Quartz
+import UniformTypeIdentifiers
 import RetrieverCore
+
+private extension RemoteEntry {
+    var browserSymbol: String {
+        if attributes.isDirectory { return "folder.fill" }
+        if attributes.isSymbolicLink { return "link" }
+        guard let type = UTType(filenameExtension: (name as NSString).pathExtension) else { return "doc" }
+        if type.conforms(to: .image) { return "photo" }
+        if type.conforms(to: .archive) { return "doc.zipper" }
+        if type.conforms(to: .pdf) { return "doc.richtext" }
+        if type.conforms(to: .text) { return "doc.text" }
+        return "doc"
+    }
+}
+
+private final class BrowserFileCell: NSTableCellView {
+    var isFolder = false
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { updateColors() }
+    }
+
+    func updateColors() {
+        let selected = backgroundStyle == .emphasized
+        imageView?.contentTintColor = selected ? .alternateSelectedControlTextColor :
+            (isFolder ? .systemBlue : .secondaryLabelColor)
+        textField?.textColor = selected ? .alternateSelectedControlTextColor :
+            (imageView == nil ? .secondaryLabelColor : .labelColor)
+    }
+}
 
 private let previewConfirmationLimitBytes: UInt64 = 1_000_000
 
@@ -287,6 +316,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
         for (id, title, width) in [("name", "Name", 430.0), ("size", "Size", 100.0), ("modified", "Modified", 180.0)] {
             let column = NSTableColumn(identifier: .init(id))
             column.title = title
+            if id == "size" { column.headerCell.alignment = .right }
             column.width = width
             column.minWidth = id == "name" ? 180 : 80
             table.addTableColumn(column)
@@ -298,10 +328,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
         table.setDraggingSourceOperationMask([], forLocal: true)
         table.outlineTableColumn = table.tableColumns.first
-        table.indentationPerLevel = 24
-        table.rowHeight = 30
-        table.controlSize = .large
-        table.usesAlternatingRowBackgroundColors = true
+        table.indentationPerLevel = 16
+        table.rowHeight = 27
+        table.controlSize = .regular
+        table.usesAlternatingRowBackgroundColors = false
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.target = self
         table.doubleAction = #selector(openSelected(_:))
@@ -562,15 +592,36 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSOutli
         case "modified": value = entry.attributes.modified.map { DateFormatter.localizedString(from: $0, dateStyle: .short, timeStyle: .short) } ?? "—"
         default: value = entry.name.replacingOccurrences(of: "\n", with: "↵")
         }
-        let cell = NSTableCellView()
+        let cell = BrowserFileCell()
         let label = NSTextField(labelWithString: value)
         label.lineBreakMode = .byTruncatingMiddle
         label.translatesAutoresizingMaskIntoConstraints = false
         cell.addSubview(label)
         cell.textField = label
         cell.toolTip = entry.name
+        if tableColumn?.identifier.rawValue == "name" {
+            cell.isFolder = entry.attributes.isDirectory
+            let icon = NSImageView()
+            icon.image = NSImage(systemSymbolName: entry.browserSymbol, accessibilityDescription: nil)
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(icon)
+            cell.imageView = icon
+            if cell.isFolder {
+                label.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+            }
+            NSLayoutConstraint.activate([
+                icon.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
+                icon.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                icon.widthAnchor.constraint(equalToConstant: 16),
+                icon.heightAnchor.constraint(equalToConstant: 16),
+                label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7)
+            ])
+        } else {
+            label.leadingAnchor.constraint(equalTo: cell.leadingAnchor).isActive = true
+            if tableColumn?.identifier.rawValue == "size" { label.alignment = .right }
+        }
+        cell.updateColors()
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: tableColumn?.identifier.rawValue == "name" ? 2 : 0),
             label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
             label.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
         ])
